@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.wrangler/
+.astro/
+bundled/
+*.log
+.env
+.env.*
+.DS_Store
+.internal/

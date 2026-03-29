@@ -1,0 +1,23 @@
+{
+  "name": "cloudflare-og-image-worker",
+  "version": "1.0.0",
+  "description": "Dynamic OG image generation on Cloudflare Workers with Astro, satori, and resvg-wasm",
+  "private": false,
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nickgraynews/cloudflare-og-image-worker"
+  },
+  "keywords": [
+    "cloudflare-workers",
+    "og-image",
+    "open-graph",
+    "satori",
+    "astro",
+    "social-card"
+  ],
+  "dependencies": {
+    "workers-og": "^0.0.27"
+  }
+}
