@@ -8,3 +8,5 @@ bundled/
 .env.*
 .DS_Store
 .internal/
+docs/
+.gstack/
