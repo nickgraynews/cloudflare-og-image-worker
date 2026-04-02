@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "my-site",
   "main": "dist/_worker.js/index.js",
-  "compatibility_date": "2025-12-01",
+  "compatibility_date": "2026-04-01",
   // Both flags are required for workers-og WASM to initialize correctly
   "compatibility_flags": [
     "nodejs_compat",
