@@ -57,6 +57,8 @@ file fonts/Inter-Bold.ttf
 # If it says "HTML document" — you downloaded an error page
 ```
 
+**A note on the Workers free plan:** the free plan's bundle limit (3MB compressed) is no problem — workers-og plus two fonts is ~1MB. The tighter constraint is the free plan's **10ms CPU limit per request**: a satori render costs more than that, and Cloudflare only tolerates *infrequent* overages. In practice this works fine for low-traffic sites because the cache headers mean each unique card renders once per week — but if your cards render often (high traffic, many pages, frequent edits), expect terminated requests on free. The Workers Paid plan ($5/mo, 30s CPU) removes the issue entirely.
+
 **Font sizing tips:**
 - Each font adds ~200-400KB to your Worker bundle. Two fonts is typical.
 - Cloudflare Workers free plan allows 3MB compressed. Two fonts + workers-og fits fine.
