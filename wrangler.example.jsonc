@@ -1,16 +1,30 @@
 {
+  // Schema resolves once wrangler is installed in YOUR project (npm i -D wrangler)
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "my-site",
   "main": "dist/_worker.js/index.js",
+  // Pinned known-good date, verified with workers-og 0.0.27 +
+  // disable_nodejs_process_v2. Bump only after re-testing `wrangler dev` —
+  // newer dates can change Node.js compat defaults that workers-og relies on.
   "compatibility_date": "2026-04-01",
   // Both flags are required for workers-og WASM to initialize correctly
   "compatibility_flags": [
     "nodejs_compat",
     "disable_nodejs_process_v2"
   ],
+  // Workers Logs — see live logs + errors in the Cloudflare dashboard.
+  // Lower head_sampling_rate on high-traffic sites.
+  "observability": {
+    "enabled": true,
+    "logs": { "head_sampling_rate": 1 }
+  },
   "assets": {
     "directory": "dist",
     "binding": "ASSETS",
     "not_found_handling": "none"
   }
+  // Optional URL signing: never put the secret here (config is committed).
+  // Set it as a Worker secret instead:
+  //   npx wrangler secret put OG_SIGNING_SECRET
+  // For local dev, put OG_SIGNING_SECRET=... in .dev.vars (gitignored).
 }

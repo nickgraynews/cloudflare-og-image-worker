@@ -6,6 +6,7 @@ bundled/
 *.log
 .env
 .env.*
+.dev.vars
 .DS_Store
 .internal/
 docs/

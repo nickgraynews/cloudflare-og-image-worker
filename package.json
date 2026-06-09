@@ -1,6 +1,6 @@
 {
   "name": "cloudflare-og-image-worker",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Dynamic OG image generation on Cloudflare Workers with Astro, satori, and resvg-wasm",
   "private": false,
   "type": "module",
@@ -17,7 +17,15 @@
     "astro",
     "social-card"
   ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
   "dependencies": {
     "workers-og": "^0.0.27"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.2",
+    "astro": "^5.0.0",
+    "typescript": "^5.6.0"
   }
 }

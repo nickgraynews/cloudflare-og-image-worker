@@ -1,39 +1,52 @@
 /**
- * Dynamic OG Image Generator for Cloudflare Workers
+ * Portable OG card renderer for Cloudflare Workers.
  *
- * Generates 1200x630 PNG social sharing images using workers-og (satori + resvg-wasm).
- * Designed for Astro SSR on Cloudflare Workers, but the core logic works with
- * any framework that runs on Workers.
+ * renderOgCard({title, subtitle, siteName, template}) -> 1200x630 PNG Response.
+ * A pure function of its parameters — it never fetches from a CMS, so it
+ * works for every page of any site (and is exactly the shape a central
+ * multi-tenant OG worker needs: text in, PNG out).
  *
  * Prerequisites:
  *   - workers-og installed (pnpm add workers-og)
  *   - rawFonts Vite plugin registered (see vite-plugin-raw-fonts.ts)
- *   - Font .ttf files in fonts/
- *   - nodejs_compat in wrangler.jsonc compatibility_flags
+ *   - Font .ttf files in fonts/ (satori needs .ttf — woff2/otf silently fail)
+ *   - nodejs_compat + disable_nodejs_process_v2 in wrangler compatibility_flags
  */
 
-import type { APIRoute } from "astro";
 import { ImageResponse } from "workers-og";
+import type { OgCardParams, TemplateName } from "./og-params";
+
+// Re-export the light shared types/constants so route files only need one import.
+export {
+  TEMPLATE_VERSION,
+  type OgCardParams,
+  type TemplateName,
+} from "./og-params";
 
 // --- FONT IMPORTS ---
-// These are transformed by the rawFonts Vite plugin at build time.
-// Each import becomes an ArrayBuffer containing the raw font bytes.
+// Transformed by the rawFonts Vite plugin at build time: each import becomes
+// an ArrayBuffer of the raw font bytes (typed via src/env.d.ts).
 // Replace these with your own fonts — any .ttf file works.
-// @ts-ignore — transformed by rawFonts Vite plugin
 import InterBold from "../../fonts/Inter-Bold.ttf";
-// @ts-ignore — transformed by rawFonts Vite plugin
 import InterRegular from "../../fonts/Inter-Regular.ttf";
 
 // --- CONFIGURATION ---
 // Customize these for your site.
 
+/** Used when no title is passed, and for the last-resort retry card. */
+export const SITE_TITLE = "My Site";
+
+/** Place a static fallback image at public/social-card.png (only used by the
+ * routes' catch blocks if even the minimal retry render fails). */
+export const FALLBACK_IMAGE = "/social-card.png";
+
 const OG_WIDTH = 1200;
 const OG_HEIGHT = 630;
 
-/** Place a static fallback image at public/social-card.png */
-const FALLBACK_IMAGE = "/social-card.png";
-
-/** Cache: 1 day browser, 7 days CDN, stale-while-revalidate 1 day */
+/** Cache: 1 day browser, 7 days CDN, stale-while-revalidate 1 day.
+ * Because the og:image URL carries the title text, a title/meta edit changes
+ * the URL and busts these caches automatically — stable content stays cached
+ * the full window. */
 const CACHE_HEADERS = {
   "Content-Type": "image/png",
   "Cache-Control":
@@ -41,31 +54,66 @@ const CACHE_HEADERS = {
   "CDN-Cache-Control": "max-age=604800",
 };
 
-// --- HTML ENTITY CLEANUP ---
-// CMS content often contains HTML entities that satori renders as literal text.
-// Satori does NOT process HTML entities — you must convert them to real characters.
+const FONTS = [
+  {
+    name: "Inter",
+    data: InterBold,
+    weight: 700 as const,
+    style: "normal" as const,
+  },
+  {
+    name: "Inter",
+    data: InterRegular,
+    weight: 400 as const,
+    style: "normal" as const,
+  },
+];
 
-function cleanText(raw: string): string {
+// --- HTML ENTITY CLEANUP ---
+// CMS text often arrives HTML-entity-encoded (&#8230;, &amp;, tags). Satori
+// does NOT process HTML entities — they render as literal text — so we decode
+// them to real characters here, inside the renderer, and callers can pass raw
+// CMS text. Decoding numeric entities generically covers every &#NNNN; form.
+
+function fromCodePointSafe(codePoint: number): string {
+  try {
+    return String.fromCodePoint(codePoint);
+  } catch {
+    return "";
+  }
+}
+
+export function cleanText(raw: string): string {
   return raw
-    .replace(/&#8230;/g, "\u2026") // ellipsis
-    .replace(/&#8217;/g, "\u2019") // right single quote
-    .replace(/&#8216;/g, "\u2018") // left single quote
-    .replace(/&#8220;/g, "\u201C") // left double quote
-    .replace(/&#8221;/g, "\u201D") // right double quote
-    .replace(/&#8211;/g, "\u2013") // en dash
-    .replace(/&#8212;/g, "\u2014") // em dash
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
+      fromCodePointSafe(parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/g, (_, dec: string) =>
+      fromCodePointSafe(parseInt(dec, 10)),
+    )
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
-    .replace(/<[^>]*>/g, ""); // strip any remaining HTML tags
+    .replace(/<[^>]*>/g, "") // strip any remaining HTML tags
+    .trim();
 }
 
-// --- TITLE DISPLAY HELPER ---
-// Shared logic for truncating long titles and scaling font size.
-// Extracted from templates to keep them DRY.
+// --- TEXT DISPLAY HELPERS ---
+// Truncation uses Array.from so emoji / surrogate pairs are never split in
+// half (plain .slice() can cut an emoji into a broken glyph).
+
+function truncate(text: string, maxLength: number): string {
+  const chars = Array.from(text);
+  return chars.length > maxLength
+    ? chars.slice(0, maxLength - 3).join("") + "..."
+    : text;
+}
 
 function prepareTitleDisplay(
-  title: string,
+  rawTitle: string,
   maxLength = 60,
   sizes: { short: string; medium: string; long: string } = {
     short: "96px",
@@ -73,25 +121,21 @@ function prepareTitleDisplay(
     long: "72px",
   },
 ): { displayTitle: string; fontSize: string } {
-  const displayTitle =
-    title.length > maxLength
-      ? title.slice(0, maxLength - 3) + "..."
-      : title;
+  const displayTitle = truncate(cleanText(rawTitle), maxLength);
+  const length = Array.from(displayTitle).length;
 
   const fontSize =
-    displayTitle.length > 40
-      ? sizes.long
-      : displayTitle.length > 25
-        ? sizes.medium
-        : sizes.short;
+    length > 40 ? sizes.long : length > 25 ? sizes.medium : sizes.short;
 
   return { displayTitle, fontSize };
 }
 
-function prepareSubtitle(subtitle: string | undefined, maxLength = 140): string {
+function prepareSubtitle(
+  subtitle: string | undefined,
+  maxLength = 140,
+): string {
   if (!subtitle) return "";
-  const clean = cleanText(subtitle);
-  return clean.length > maxLength ? clean.slice(0, maxLength - 3) + "..." : clean;
+  return truncate(cleanText(subtitle), maxLength);
 }
 
 // --- TEMPLATES ---
@@ -185,144 +229,66 @@ function templateDark(data: TemplateData): string {
 
   let siteNameHtml = "";
   if (data.siteName) {
-    siteNameHtml = `<div style="display: flex; font-size: 22px; color: #6b7280; font-family: Inter, sans-serif; margin-top: auto;">${data.siteName}</div>`;
+    siteNameHtml = `<div style="display: flex; font-size: 22px; color: #6b7280; font-family: Inter, sans-serif; margin-top: auto;">${cleanText(data.siteName)}</div>`;
   }
 
   return `<div style="display: flex; flex-direction: column; width: ${OG_WIDTH}px; height: ${OG_HEIGHT}px; background-color: #0f172a; padding: 80px;"><div style="display: flex; width: 80px; height: 4px; background-color: #3b82f6; margin-bottom: 40px;"></div><div style="display: flex; font-size: ${fontSize}; font-weight: 700; color: #f8fafc; line-height: 1.1; letter-spacing: -0.02em; font-family: Inter, sans-serif;">${displayTitle}</div>${subtitleHtml}${siteNameHtml}</div>`;
 }
 
-// Map of available templates
-const templates = {
+export const templates: Record<TemplateName, (data: TemplateData) => string> = {
   minimal: templateMinimal,
   grid: templateGrid,
   dark: templateDark,
-} as const;
-
-type TemplateName = keyof typeof templates;
-
-// --- DATA FETCHING ---
-// Choose the option that matches your data source, then delete the other.
-
-interface PostMeta {
-  title: string;
-  subtitle?: string;
-}
-
-// Option A: Astro Content Collections (Markdown/MDX files)
-// Works with any static content in src/content/
-async function fetchPostData(slug: string): Promise<PostMeta | null> {
-  try {
-    const { getEntry } = await import("astro:content");
-    const post = await getEntry("blog", slug);
-    if (!post) return null;
-    return {
-      title: post.data.title,
-      subtitle: post.data.description || post.data.excerpt,
-    };
-  } catch {
-    return null;
-  }
-}
-
-// Option B: CMS REST API (WordPress, Payload, Strapi, etc.)
-// Uncomment this function and delete Option A if using a headless CMS.
-//
-// async function fetchPostData(slug: string): Promise<PostMeta | null> {
-//   const apiUrl = import.meta.env.CMS_API_URL || "https://your-cms.example.com/api";
-//   try {
-//     // WordPress: /wp-json/wp/v2/posts?slug=${slug}
-//     // Payload:   /api/posts?where[slug][equals]=${slug}
-//     // Strapi:    /api/articles?filters[slug][$eq]=${slug}
-//     const res = await fetch(`${apiUrl}/posts?slug=${slug}`);
-//     if (!res.ok) return null;
-//     const data = await res.json();
-//     const post = data[0] || data.docs?.[0] || data.data?.[0];
-//     if (!post) return null;
-//     return {
-//       title: post.title,
-//       subtitle: post.excerpt || post.description,
-//     };
-//   } catch {
-//     return null;
-//   }
-// }
-
-// --- ASTRO ENDPOINT ---
-// This is the actual route handler. For non-Astro frameworks, adapt the
-// request/response handling but keep the ImageResponse + arrayBuffer pattern.
-
-export const prerender = false;
-
-export const GET: APIRoute = async ({ params, request }) => {
-  const { slug } = params;
-  if (!slug) {
-    return new Response("Not found", { status: 404 });
-  }
-
-  try {
-    const post = await fetchPostData(slug);
-
-    if (!post) {
-      return new Response(null, {
-        status: 302,
-        headers: { Location: FALLBACK_IMAGE },
-      });
-    }
-
-    // Template selection: use ?template=dark (or grid, minimal)
-    // Defaults to "minimal". Invalid values fall back to "minimal".
-    const url = new URL(request.url);
-    const templateParam = url.searchParams.get("template") || "minimal";
-    const templateName: TemplateName =
-      templateParam in templates
-        ? (templateParam as TemplateName)
-        : "minimal";
-
-    const html = templates[templateName]({
-      title: post.title,
-      subtitle: post.subtitle,
-    });
-
-    const response = new ImageResponse(html, {
-      width: OG_WIDTH,
-      height: OG_HEIGHT,
-      fonts: [
-        {
-          name: "Inter",
-          data: InterBold,
-          weight: 700,
-          style: "normal",
-        },
-        {
-          name: "Inter",
-          data: InterRegular,
-          weight: 400,
-          style: "normal",
-        },
-      ],
-    });
-
-    // CRITICAL: Read the full ArrayBuffer before creating the response.
-    // Passing response.body directly to new Response() produces 0-byte
-    // downloads on Cloudflare Workers. This is the #1 most confusing bug.
-    const pngBuffer = await response.arrayBuffer();
-
-    if (pngBuffer.byteLength === 0) {
-      return new Response(null, {
-        status: 302,
-        headers: { Location: FALLBACK_IMAGE },
-      });
-    }
-
-    return new Response(pngBuffer, {
-      status: 200,
-      headers: CACHE_HEADERS,
-    });
-  } catch (err) {
-    console.error("OG image generation failed:", err);
-    return new Response(null, {
-      status: 302,
-      headers: { Location: FALLBACK_IMAGE },
-    });
-  }
 };
+
+function resolveTemplate(name: string | undefined): TemplateName {
+  return name && name in templates ? (name as TemplateName) : "minimal";
+}
+
+// --- RENDERER ---
+
+async function renderHtmlToPng(html: string): Promise<ArrayBuffer> {
+  const response = new ImageResponse(html, {
+    width: OG_WIDTH,
+    height: OG_HEIGHT,
+    fonts: FONTS,
+  });
+  // CRITICAL: read the full ArrayBuffer before constructing the final
+  // Response. Passing response.body straight through produces 0-byte
+  // downloads on Cloudflare Workers. This is the #1 most confusing bug.
+  return response.arrayBuffer();
+}
+
+/**
+ * Render a 1200x630 OG card PNG from title + optional subtitle. Returns a
+ * 200 Response with cache headers.
+ *
+ * Failure behavior (production-learned): render inline, don't redirect.
+ * Social scrapers handle a direct 200 image better than a 302, and a 302
+ * depends on a static file existing. If the requested render yields 0 bytes
+ * (satori silently fails on bad input), retry once with a title-only minimal
+ * card; throw only if even that fails — callers (the route files) catch and
+ * 302 to FALLBACK_IMAGE as the catastrophic last resort.
+ */
+export async function renderOgCard(params: OgCardParams): Promise<Response> {
+  const template = resolveTemplate(params.template);
+  const title = params.title && params.title.trim() ? params.title : SITE_TITLE;
+
+  let pngBuffer = await renderHtmlToPng(
+    templates[template]({
+      title,
+      subtitle: params.subtitle,
+      siteName: params.siteName,
+    }),
+  );
+
+  if (pngBuffer.byteLength === 0) {
+    // Minimal retry: site title only, simplest template.
+    pngBuffer = await renderHtmlToPng(templateMinimal({ title: SITE_TITLE }));
+    if (pngBuffer.byteLength === 0) {
+      throw new Error("OG card render produced 0 bytes");
+    }
+  }
+
+  return new Response(pngBuffer, { status: 200, headers: CACHE_HEADERS });
+}

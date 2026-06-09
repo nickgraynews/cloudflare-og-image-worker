@@ -1,0 +1,11 @@
+{
+  // Repo-internal typecheck config (`npm run typecheck`). You don't need this
+  // file in your own project — your Astro tsconfig already covers the copied
+  // files.
+  "extends": "astro/tsconfigs/strict",
+  "include": ["src/**/*.ts", "src/**/*.d.ts", "types/**/*.d.ts"],
+  "compilerOptions": {
+    "noEmit": true,
+    "skipLibCheck": true
+  }
+}

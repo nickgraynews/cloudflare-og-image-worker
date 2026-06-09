@@ -1,0 +1,46 @@
+---
+/**
+ * Example head wiring for the query-param OG card endpoint.
+ *
+ * This is the one-time change that gives EVERY page a real OG card: when no
+ * explicit ogImage is passed, the card URL is built from the title +
+ * description the head component already receives. Editing a page title
+ * changes the URL, which busts the CDN cache and makes social platforms
+ * refetch — no manual re-scraping.
+ *
+ * Merge the og/twitter image logic into your existing BaseHead/SEO
+ * component; this file is a reference, not a drop-in (every site's head
+ * component differs).
+ */
+import { buildOgCardUrl } from "../lib/og-sign";
+
+interface Props {
+  title: string;
+  description?: string;
+  /** Pass an explicit image URL to override the generated card. */
+  ogImage?: string;
+}
+
+const { title, description, ogImage } = Astro.props;
+
+// Worker secrets are exposed on locals.runtime.env by the Cloudflare
+// adapter. If OG_SIGNING_SECRET isn't set, the URL is built unsigned and
+// the endpoint accepts unsigned requests — signing is opt-in.
+const secret = (
+  Astro.locals as { runtime?: { env?: Record<string, string | undefined> } }
+).runtime?.env?.OG_SIGNING_SECRET;
+
+const cardURL = await buildOgCardUrl(
+  { title, subtitle: description },
+  { secret },
+);
+const socialImageURL = new URL(ogImage ?? cardURL, Astro.url).href;
+---
+
+<meta property="og:title" content={title} />
+{description && <meta property="og:description" content={description} />}
+<meta property="og:image" content={socialImageURL} />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:image" content={socialImageURL} />

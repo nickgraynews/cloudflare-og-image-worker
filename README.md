@@ -6,6 +6,18 @@ Built for **Astro + Cloudflare Workers**, but the core patterns work with any fr
 
 **What this solves:** OG image generation on Cloudflare Workers is hard. WASM modules must be statically imported. Fonts can't be fetched at runtime. Satori's HTML subset has undocumented rules. Response streaming breaks on Workers. This repo packages all the fixes.
 
+**How it works:** the card endpoint is a pure function of the URL —
+
+```
+/og/card.png/?title=Hello%20World&subtitle=A%20short%20description&template=dark
+```
+
+Every page already knows its own `<title>` and meta description at render time, so it builds that URL itself (one change in your head component). That means:
+
+- **Every page gets a real card** — posts, homepage, category pages, about — with no per-page wiring.
+- **Edits auto-refresh.** The title is *in* the URL, so changing a title changes the `og:image` URL, which busts the CDN cache and makes Facebook/LinkedIn/Slack/iMessage refetch. No manual re-scraping.
+- **No CMS coupling.** The renderer never fetches content; it works with any stack.
+
 ## Quick Start
 
 ### 1. Install workers-og
@@ -20,7 +32,7 @@ That's it. `workers-og` bundles satori + resvg-wasm. You don't need to install t
 
 This repo includes [Inter](https://rsms.me/inter/) (Bold and Regular) in `fonts/`. You can use them as-is or replace them with your own.
 
-**To use different fonts:** drop any `.ttf` file into `fonts/` and update the imports in `og-image.ts`.
+**To use different fonts:** drop any `.ttf` file into `fonts/` and update the imports in `src/lib/og-card.ts`.
 
 Only `.ttf` files work. Satori does not support `.otf`, `.woff`, or `.woff2`.
 
@@ -49,7 +61,7 @@ file fonts/Inter-Bold.ttf
 - Each font adds ~200-400KB to your Worker bundle. Two fonts is typical.
 - Cloudflare Workers free plan allows 3MB compressed. Two fonts + workers-og fits fine.
 - If you need many weights, consider a [variable font](https://fonts.google.com/?vfonly=true) (one file, all weights).
-- Check your bundle size: `wrangler deploy --dry-run --outdir bundled/`
+- Check your bundle size: `npx wrangler deploy --dry-run --outdir bundled/`
 
 ### 3. Add the Vite Plugin
 
@@ -69,29 +81,39 @@ export default defineConfig({
 
 This reads font files during the Vite build (Node.js) and inlines them as `Uint8Array` ArrayBuffers in the Worker bundle.
 
-### 4. Create the OG Endpoint
+### 4. Copy the Endpoint Files
 
-Copy `src/og-image.ts` to `src/pages/og/[slug].png.ts` in your Astro project. Customize:
+Copy these into your Astro project (same paths):
 
-- **Data source** — the file includes two options:
-  - **Option A: Astro Content Collections** — reads title/description from your Markdown frontmatter. Works out of the box if you use `src/content/`.
-  - **Option B: CMS REST API** — commented-out example for WordPress, Payload, Strapi, or any REST API. Uncomment and delete Option A.
-- **Font imports** — update the paths if you changed font files
-- **Template** — defaults to `minimal`. Switch via `?template=dark` query param or hardcode your choice.
-- **Colors and fonts** — match your site's design
+```
+src/lib/og-card.ts          # the renderer + 3 templates — customize SITE_TITLE, fonts, colors
+src/lib/og-params.ts        # param types + URL codecs
+src/lib/og-sign.ts          # buildOgCardUrl helper + optional HMAC signing
+src/pages/og/card.png.ts    # the endpoint
+```
+
+Also merge the `*.ttf` module declaration from `src/env.d.ts` into your project's `env.d.ts` (it types the font imports).
 
 ### 5. Wire Up the Meta Tag
 
+In your head component (see `src/components/BaseHead.example.astro` for a full example):
+
 ```astro
 ---
-// In your layout (e.g., BlogPost.astro)
-const ogImage = `/og/${post.slug}.png/`;
+import { buildOgCardUrl } from "../lib/og-sign";
+
+const { title, description, ogImage } = Astro.props;
+const cardURL = await buildOgCardUrl({ title, subtitle: description });
+const socialImageURL = new URL(ogImage ?? cardURL, Astro.url).href;
 ---
-<meta property="og:image" content={new URL(ogImage, Astro.site).href} />
+<meta property="og:image" content={socialImageURL} />
 <meta property="og:image:width" content="1200" />
 <meta property="og:image:height" content="630" />
-<meta name="twitter:image" content={new URL(ogImage, Astro.site).href} />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:image" content={socialImageURL} />
 ```
+
+That one default covers every page. For blog posts, pass the post's title/excerpt to the same helper from your article layout.
 
 ### 6. Add nodejs_compat to Wrangler
 
@@ -102,11 +124,11 @@ const ogImage = `/og/${post.slug}.png/`;
 }
 ```
 
-See `wrangler.example.jsonc` for a full example.
+See `wrangler.example.jsonc` for a full example (including the recommended `observability` block).
 
 ## Templates
 
-Three built-in templates. Select at runtime with `?template=minimal` (or `grid`, `dark`). Invalid values fall back to `minimal`.
+Three built-in templates. Select with `?template=minimal` (or `grid`, `dark`). Invalid values fall back to `minimal`.
 
 ### Minimal
 Clean white background, huge title, optional subtitle. Inspired by [shadcn/ui](https://ui.shadcn.com) and [Nextra](https://nextra.site).
@@ -115,7 +137,7 @@ Clean white background, huge title, optional subtitle. Inspired by [shadcn/ui](h
 Cream background with subtle grid lines, huge title, italic subtitle. The style used on [friendshiprecession.com](https://friendshiprecession.com).
 
 ### Dark
-Dark navy background, white text, blue accent line, optional site name. Inspired by [Linear](https://linear.app) and [GitHub](https://github.com) repo cards.
+Dark navy background, white text, blue accent line, optional site name (`?siteName=...`). Inspired by [Linear](https://linear.app) and [GitHub](https://github.com) repo cards.
 
 ### Writing Your Own Template
 
@@ -128,7 +150,44 @@ function myTemplate(data: TemplateData): string {
 }
 ```
 
-Add your template to the `templates` map in `og-image.ts` and it becomes selectable via `?template=yourname`.
+Add your template to the `templates` map in `src/lib/og-card.ts` and it becomes selectable via `?template=yourname`. When you change a template's look, bump `TEMPLATE_VERSION` in `src/lib/og-params.ts` — it's part of every generated URL, so bumping it busts the CDN **and** social platform caches for every card at once.
+
+## Optional: URL Signing (abuse protection)
+
+An unsigned card endpoint is an open image generator — anyone can render arbitrary text with your Worker (cache pollution, junk render CPU, offensive content on your domain). Signing makes card URLs tamper-proof, and it's one secret away:
+
+```bash
+npx wrangler secret put OG_SIGNING_SECRET
+# For local dev: echo 'OG_SIGNING_SECRET=dev-secret' >> .dev.vars  (gitignored)
+```
+
+That's the whole switch. `buildOgCardUrl` reads the secret from `Astro.locals.runtime.env` (pass it as shown in `BaseHead.example.astro`) and appends `&sig=...`; the endpoint rejects unsigned or tampered URLs with a 404 once the secret exists. No secret = signing disabled, everything renders unsigned.
+
+Notes:
+- Never put the secret in `wrangler.jsonc` `vars` — config files get committed.
+- Signing uses WebCrypto (HMAC-SHA-256), so the same code runs on Workers, Node 20+, and any edge runtime.
+- Local dev needs `platformProxy: { enabled: true }` in your Cloudflare adapter config so `.dev.vars` reaches `locals.runtime.env`.
+
+## Optional: Path-Encoded URLs
+
+Some CDN configurations strip or ignore query strings. For those, the same endpoint logic is available with params encoded in the path (Cloudinary style):
+
+```
+/og/d/template_dark,title_Hello%20World,v_1/card.png/
+```
+
+Copy `src/pages/og/d/[params]/card.png.ts` and build URLs with `buildOgCardUrl(params, { style: "path" })`. Same renderer, same signing; only the URL shape differs. Cloudflare's own CDN handles query strings fine — you likely only need this behind other CDNs or aggressive proxy layers.
+
+## Variant: Slug-Based Endpoint
+
+The original pattern: `og:image` points at `/og/<slug>.png/` and the endpoint fetches the post's title/excerpt by slug. Prefer the query-param endpoint for new setups — it covers every page (not just posts) and auto-refreshes caches on edits. Use the slug variant when the text can't live in the URL (e.g. your meta tags are generated by a system that only knows the slug), or keep it alongside as an alias so card URLs shared before a switch don't break.
+
+Copy `src/pages/og/[slug].png.ts` and pick a data source inside it:
+
+- **Option A: Astro Content Collections** — reads title/description from your Markdown frontmatter. Works out of the box with `src/content/`.
+- **Option B: CMS REST API** — commented-out example for WordPress, Payload, Strapi, or any REST API. Uncomment and delete Option A.
+
+Unknown slugs render a site-title card inline (no redirect) — see the pitfalls table for why.
 
 ## Satori HTML/CSS Reference
 
@@ -165,7 +224,7 @@ Satori renders a subset of HTML/CSS to SVG. Here's what works on Cloudflare Work
 
 3. **Font names must match exactly**. The `font-family` in your CSS must match the `name` in the `fonts[]` array passed to `ImageResponse`.
 
-4. **No HTML entities**. Satori renders `&#8230;` as literal text. Use real Unicode characters: `...` becomes `\u2026`.
+4. **No HTML entities**. Satori renders `&#8230;` as literal text. The renderer's `cleanText` decodes numeric and common named entities for you — but text you hardcode in templates should use real Unicode characters.
 
 ## Adding SVG Icons
 
@@ -188,35 +247,37 @@ const icon = `data:image/svg+xml,${encodeURIComponent(
 |---------|---------|-----|
 | No font data passed | Valid PNG but no visible text | Pass fonts in the `fonts[]` array with ArrayBuffer data |
 | Whitespace in HTML | `Expected <div> to have explicit "display: flex"` | Remove all newlines/spaces between elements |
-| HTML entities in text | `&#8230;` appears as literal text | Use Unicode characters directly |
+| HTML entities in text | `&#8230;` appears as literal text | Decode to Unicode (the renderer's `cleanText` does this) |
 | `response.body` piped to new Response | 200 status but 0 bytes downloaded | Use `await response.arrayBuffer()` then `new Response(pngBuffer)` |
+| 302 redirect as the failure path | Broken previews when the static fallback doesn't exist; some scrapers mishandle redirects | Render a site-title card inline on failure; keep 302 only as the catastrophic last resort |
 | Font file too small (<5KB) | You downloaded an error page, not a font | Verify with `file font.ttf` — should say "TrueType Font data" |
 | Fonts in `public/` fetched at runtime | Empty response or infinite recursion | Bundle via Vite plugin, not runtime fetch |
 | Google Fonts returns woff2 | Satori can't read the font | Add `User-Agent: Mozilla/5.0` header when fetching CSS |
 | `@cf-wasm/og` GoogleFont class | Text never renders on Workers | Use `workers-og` with bundled fonts instead |
 | Missing `nodejs_compat` flag | WASM initialization fails | Add `"nodejs_compat"` to wrangler.jsonc `compatibility_flags` |
+| Trailing-slash redirects eat the query | Card URL works locally, 308s in prod | `trailingSlash: "always"` applies to the *path*: the slash goes before the `?` — `/og/card.png/?title=...` |
+| Emoji in titles | Rendered as a missing-glyph box | Bundle an emoji-capable font, or strip emoji before rendering — text fonts like Inter have no emoji glyphs |
 
 ## Verifying It Works
 
 ```bash
 # Check headers
-curl -sI "https://yoursite.com/og/your-post-slug.png/"
+curl -sI "https://yoursite.com/og/card.png/?title=Hello"
 # Should: HTTP/2 200, content-type: image/png
 
 # Download and verify
-curl -s "https://yoursite.com/og/your-post-slug.png/" -o test.png
+curl -s "https://yoursite.com/og/card.png/?title=Hello&subtitle=World" -o test.png
 file test.png      # "PNG image data, 1200 x 630"
 wc -c < test.png   # 20-80KB (not 0)
 
-# Test the fallback
-curl -sI "https://yoursite.com/og/nonexistent.png/"
-# Should: 302 redirect to fallback image
-
 # Test template switching
-curl -sI "https://yoursite.com/og/your-post-slug.png/?template=dark"
+curl -sI "https://yoursite.com/og/card.png/?title=Hello&template=dark"
+
+# If signing is enabled: a tampered URL must 404
+curl -sI "https://yoursite.com/og/card.png/?title=evil&sig=0000000000000000"
 
 # Check bundle size (should be under 3MB compressed for free plan)
-wrangler deploy --dry-run --outdir bundled/
+npx wrangler deploy --dry-run --outdir bundled/
 
 # Social card validators
 # Facebook: https://developers.facebook.com/tools/debug/
@@ -262,14 +323,24 @@ Libraries like `workers-og` solve #1. This repo solves all five.
 ```
 cloudflare-og-image-worker/
   src/
-    og-image.ts                  # OG image endpoint with 3 templates
-    vite-plugin-raw-fonts.ts     # Vite plugin for font bundling
+    lib/
+      og-card.ts               # Renderer + 3 templates (customize SITE_TITLE, fonts, colors)
+      og-params.ts             # Param types, TEMPLATE_VERSION, URL codecs
+      og-sign.ts               # buildOgCardUrl + optional HMAC signing
+    pages/og/
+      card.png.ts              # PRIMARY query-param endpoint
+      d/[params]/card.png.ts   # Path-encoded variant
+      [slug].png.ts            # Slug-based variant (CMS fetch)
+    components/
+      BaseHead.example.astro   # Head wiring example
+    env.d.ts                   # *.ttf module declaration
+    vite-plugin-raw-fonts.ts   # Vite plugin for font bundling
   fonts/
-    Inter-Bold.ttf               # Default font (replace with yours)
-    Inter-Regular.ttf            # Default font (replace with yours)
-    LICENSE                      # SIL Open Font License (Inter)
-  wrangler.example.jsonc         # Example Cloudflare config
-  README.md                      # This file
+    Inter-Bold.ttf             # Default font (replace with yours)
+    Inter-Regular.ttf          # Default font (replace with yours)
+    LICENSE                    # SIL Open Font License (Inter)
+  wrangler.example.jsonc       # Example Cloudflare config
+  README.md                    # This file
 ```
 
 ## Future
